@@ -853,12 +853,25 @@ impl MemoryMapping {
             return StableResult::Ok(buffer);
         }
 
-        if let Some((index, region)) = self.find_region(vm_addr) {
+        if let Some((_index, region)) = self.find_region(vm_addr) {
             if region.host_buffer().is_mutable() || access_type != AccessType::Store {
                 if let Some(host_buffer) = region.vm_to_host_buffer(vm_addr, len) {
                     return StableResult::Ok(host_buffer);
                 }
             }
+        }
+        self.recover_access_violation(access_type, vm_addr, len)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn recover_access_violation(
+        &mut self,
+        access_type: AccessType,
+        vm_addr: u64,
+        len: u64,
+    ) -> StableResult<HostBuffer, EbpfError> {
+        if let Some((index, region)) = self.find_region(vm_addr) {
             let mut region = (*region).clone();
             let max_len = self
                 .get_regions()
