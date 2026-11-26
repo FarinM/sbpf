@@ -645,8 +645,39 @@ impl AlignedMemoryMapping {
     }
 }
 
+/// A region and its extent when JIT code last found it by searching.
+#[derive(Default)]
+#[allow(dead_code)] // only read by JIT code
+pub(crate) struct JitRegionCacheEntry {
+    pub(crate) vm_addr: u64,
+    pub(crate) len: u64,
+    pub(crate) region: *const MemoryRegion,
+}
+
+/// What JIT code reads to repeat [`UnalignedMemoryMapping::find_region`] without a call.
+///
+/// The cache only picks a candidate. JIT code checks every access against the live region, and
+/// regions never overlap, so a stale entry costs a helper call and never a wrong access.
+#[derive(Default)]
+#[allow(dead_code)] // only read by JIT code
+pub(crate) struct JitRegionLookup {
+    pub(crate) regions: *const MemoryRegion,
+    // Zero unless the mapping is unaligned and initialized, so that the search finds nothing.
+    pub(crate) regions_len: usize,
+    pub(crate) region_addresses: *const u64,
+    pub(crate) region_index_lookup: *const usize,
+    pub(crate) cache: [UnsafeCell<JitRegionCacheEntry>; Self::CACHE_SIZE],
+    pub(crate) cache_next: UnsafeCell<usize>,
+}
+
+impl JitRegionLookup {
+    // must be a power of two
+    pub(crate) const CACHE_SIZE: usize = 4;
+}
+
 /// Common parts of [UnalignedMemoryMapping] and [AlignedMemoryMapping]
 pub struct MemoryMapping {
+    pub(crate) jit_region_lookup: JitRegionLookup,
     /// Access violation handler
     access_violation_handler: AccessViolationHandler,
     max_call_depth: i64,
@@ -732,6 +763,7 @@ impl MemoryMapping {
         };
 
         Self {
+            jit_region_lookup: JitRegionLookup::default(),
             access_violation_handler: Box::new(access_violation_handler),
             max_call_depth: config.max_call_depth as i64,
             stack_frame_size: config.stack_frame_size as i64,
@@ -955,6 +987,17 @@ impl MemoryMapping {
             MemoryMappingType::Unaligned(inner) => inner.initialize(),
         };
         self.initialized = result.is_ok();
+        // Sorting can move regions between slots, so this also empties the cache.
+        self.jit_region_lookup = match (&self.ty, self.initialized) {
+            (MemoryMappingType::Unaligned(inner), true) => JitRegionLookup {
+                regions: inner.regions.as_ptr(),
+                regions_len: inner.regions.len(),
+                region_addresses: inner.region_addresses.as_ptr(),
+                region_index_lookup: inner.region_index_lookup.as_ptr(),
+                ..JitRegionLookup::default()
+            },
+            _ => JitRegionLookup::default(),
+        };
         result
     }
 

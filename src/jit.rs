@@ -29,8 +29,8 @@ use crate::{
     ebpf::{self, FIRST_SCRATCH_REG, FRAME_PTR_REG, INSN_SIZE, SCRATCH_REGS},
     elf::Executable,
     error::{EbpfError, ProgramResult},
-    memory_region::MemoryMapping,
-    program::{BuiltinFunction, JitProgram, UnsealedJitProgram},
+    memory_region::{JitRegionCacheEntry, JitRegionLookup, MemoryMapping, MemoryRegion},
+    program::{BuiltinFunction, JitProgram, SBPFVersion, UnsealedJitProgram},
     vm::{get_runtime_environment_key, Config, ContextObject, EbpfVm, RuntimeEnvironmentSlot},
     x86::{
         FenceType, X86IndirectAccess, X86Instruction,
@@ -40,7 +40,7 @@ use crate::{
 };
 
 /// The maximum machine code length in bytes of a program with no guest instructions
-pub const MAX_EMPTY_PROGRAM_MACHINE_CODE_LENGTH: usize = 4096;
+pub const MAX_EMPTY_PROGRAM_MACHINE_CODE_LENGTH: usize = 8192;
 /// The maximum machine code length in bytes of a single guest instruction
 pub const MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION: usize = 110;
 /// The maximum machine code length in bytes of an instruction meter checkpoint
@@ -1180,6 +1180,135 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, 8, None)); // RSP += 8;
     }
 
+    // Returns where to patch the displacement, as emit_ins may append a NOP after the jump.
+    fn emit_local_jump(&mut self, opcode: u8) -> usize {
+        let displacement = self.offset_in_text_section + 2;
+        self.emit_ins(X86Instruction::conditional_jump_immediate(opcode, 0));
+        displacement
+    }
+
+    fn resolve_local_jump(&mut self, displacement: usize) {
+        let relative = (self.offset_in_text_section - (displacement + 4)) as i32;
+        self.result.text_section_mut()[displacement..displacement + 4].copy_from_slice(&relative.to_le_bytes());
+    }
+
+    /// Emits a load or store through an unaligned mapping without a helper call
+    ///
+    /// The region is found like in `UnalignedMemoryMapping::find_region`: a small cache first, then
+    /// the Eytzinger search. The access only happens if it fits the live region. Otherwise all
+    /// registers are restored and execution continues behind this routine, where the caller
+    /// emits the helper call.
+    ///
+    /// On entry REGISTER_SCRATCH holds the guest address and RSP points at the return address.
+    /// The pc at RSP - 8 and the value to store at RSP - 16 are left alone for the helper.
+    /// Loads return their value in REGISTER_SCRATCH.
+    fn emit_unaligned_translation(&mut self, len: u64, is_store: bool, decode_immediate: bool) {
+        // Borrowed registers go into the red zone, as nothing is called before restoring them.
+        let saved_rax = X86IndirectAccess::OffsetIndexShift(-24, RSP, 0);
+        let saved_rcx = X86IndirectAccess::OffsetIndexShift(-32, RSP, 0);
+        let saved_rdx = X86IndirectAccess::OffsetIndexShift(-40, RSP, 0);
+        let lookup = |offset: usize| X86IndirectAccess::Offset((mem::offset_of!(MemoryMapping, jit_region_lookup) + offset) as i32);
+        let region = |offset: usize| Some(X86IndirectAccess::Offset(offset as i32));
+        let cache = mem::offset_of!(JitRegionLookup, cache);
+        let entry_size = mem::size_of::<JitRegionCacheEntry>();
+
+        self.emit_ins(X86Instruction::store(OperandSize::S64, RAX, RSP, saved_rax));
+        self.emit_ins(X86Instruction::store(OperandSize::S64, RCX, RSP, saved_rcx));
+        self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, RAX, X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping))));
+
+        // Probe the cache. An empty entry has a length of zero and never matches.
+        let mut cache_hits = Vec::with_capacity(JitRegionLookup::CACHE_SIZE);
+        for index in 0..JitRegionLookup::CACHE_SIZE {
+            let entry = cache + index * entry_size;
+            self.emit_ins(X86Instruction::mov(OperandSize::S64, REGISTER_SCRATCH, RCX));
+            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x2b, RCX, RAX, Some(lookup(entry + mem::offset_of!(JitRegionCacheEntry, vm_addr))))); // RCX -= entry.vm_addr;
+            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x3b, RCX, RAX, Some(lookup(entry + mem::offset_of!(JitRegionCacheEntry, len))))); // RCX.cmp(entry.len)
+            self.emit_ins(X86Instruction::load(OperandSize::S64, RAX, RCX, lookup(entry + mem::offset_of!(JitRegionCacheEntry, region)))); // Leaves the flags alone
+            cache_hits.push(self.emit_local_jump(0x82));
+        }
+
+        // Search: index = 1; while index <= regions_len { index = 2 * index + (region_addresses[index - 1] <= vm_addr) }
+        self.emit_ins(X86Instruction::store(OperandSize::S64, RDX, RSP, saved_rdx));
+        self.emit_ins(X86Instruction::load(OperandSize::S64, RAX, RDX, lookup(mem::offset_of!(JitRegionLookup, region_addresses))));
+        self.emit_ins(X86Instruction::load_immediate(RCX, 1));
+        let search_step = self.offset_in_text_section;
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x3b, RCX, RAX, Some(lookup(mem::offset_of!(JitRegionLookup, regions_len)))));
+        let search_done = self.emit_local_jump(0x87);
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x3b, REGISTER_SCRATCH, RDX, Some(X86IndirectAccess::OffsetIndexShift(-8, RCX, 3)))); // Sets the carry flag if vm_addr < region_addresses[index - 1]
+        self.emit_ins(X86Instruction::lea(OperandSize::S64, RCX, RCX, Some(X86IndirectAccess::OffsetIndexShift(0, RCX, 0))));
+        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 3, RCX, -1, None)); // index = index + 1 - carry;
+        self.emit_ins(X86Instruction::jump_immediate((search_step as isize - (self.offset_in_text_section + 5) as isize) as i32));
+        self.resolve_local_jump(search_done);
+        // index >>= index.trailing_zeros() + 1; which is zero if no region starts at or below vm_addr
+        self.emit_ins(X86Instruction::mov(OperandSize::S64, RCX, RDX));
+        self.emit_ins(X86Instruction::alu_escaped(OperandSize::S64, 1, 0xbc, RCX, RCX, None));
+        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S32, 0x81, 0, RCX, 1, None));
+        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0xd3, 5, RDX, 0, None));
+        let no_region = self.emit_local_jump(0x84);
+        // RCX = &regions[region_index_lookup[index - 1]];
+        self.emit_ins(X86Instruction::load(OperandSize::S64, RAX, RCX, lookup(mem::offset_of!(JitRegionLookup, region_index_lookup))));
+        self.emit_ins(X86Instruction::load(OperandSize::S64, RCX, RCX, X86IndirectAccess::OffsetIndexShift(-8, RDX, 3)));
+        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x69, RCX as u8, RCX, mem::size_of::<MemoryRegion>() as i64, None));
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, RCX, RAX, Some(lookup(mem::offset_of!(JitRegionLookup, regions)))));
+        // Remember it in the next cache entry, round robin
+        self.emit_ins(X86Instruction::load(OperandSize::S64, RAX, RDX, lookup(mem::offset_of!(JitRegionLookup, cache_next))));
+        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RDX, 1, None));
+        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 4, RDX, (JitRegionLookup::CACHE_SIZE - 1) as i64, None));
+        self.emit_ins(X86Instruction::store(OperandSize::S64, RDX, RAX, lookup(mem::offset_of!(JitRegionLookup, cache_next))));
+        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x69, RDX as u8, RDX, entry_size as i64, None));
+        self.emit_ins(X86Instruction::lea(OperandSize::S64, RAX, RDX, Some(X86IndirectAccess::OffsetIndexShift((mem::offset_of!(MemoryMapping, jit_region_lookup) + cache) as i32, RDX, 0))));
+        for (source, target) in [
+            (mem::offset_of!(MemoryRegion, vm_addr), mem::offset_of!(JitRegionCacheEntry, vm_addr)),
+            (mem::offset_of!(MemoryRegion, len), mem::offset_of!(JitRegionCacheEntry, len)),
+        ] {
+            self.emit_ins(X86Instruction::load(OperandSize::S64, RCX, RAX, X86IndirectAccess::Offset(source as i32)));
+            self.emit_ins(X86Instruction::store(OperandSize::S64, RAX, RDX, X86IndirectAccess::Offset(target as i32)));
+        }
+        self.emit_ins(X86Instruction::store(OperandSize::S64, RCX, RDX, X86IndirectAccess::Offset(mem::offset_of!(JitRegionCacheEntry, region) as i32)));
+        self.emit_ins(X86Instruction::load(OperandSize::S64, RSP, RDX, saved_rdx));
+
+        // RCX points to the candidate region and RAX is free from here on
+        for cache_hit in cache_hits {
+            self.resolve_local_jump(cache_hit);
+        }
+        let mut mismatches = Vec::with_capacity(4);
+        if is_store {
+            self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S8, RCX, 0, region(mem::offset_of!(MemoryRegion, is_writable))));
+            mismatches.push(self.emit_local_jump(0x84));
+        }
+        self.emit_ins(X86Instruction::mov(OperandSize::S64, REGISTER_SCRATCH, RAX));
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x2b, RAX, RCX, region(mem::offset_of!(MemoryRegion, vm_addr)))); // RAX = vm_addr - region.vm_addr;
+        mismatches.push(self.emit_local_jump(0x82)); // The region starts above vm_addr
+        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RAX, len as i64, None));
+        mismatches.push(self.emit_local_jump(0x82)); // The end of the access overflowed
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x3b, RAX, RCX, region(mem::offset_of!(MemoryRegion, len))));
+        mismatches.push(self.emit_local_jump(0x87)); // The access ends past the region
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, RAX, RCX, region(mem::offset_of!(MemoryRegion, host_addr)))); // RAX = host address of the end of the access;
+        let size = match len { 1 => OperandSize::S8, 2 => OperandSize::S16, 4 => OperandSize::S32, 8 => OperandSize::S64, _ => unreachable!() };
+        let host_access = X86IndirectAccess::Offset(-(len as i32));
+        if is_store {
+            self.emit_ins(X86Instruction::load(OperandSize::S64, RSP, RCX, X86IndirectAccess::OffsetIndexShift(-16, RSP, 0)));
+            if decode_immediate {
+                // Second half of emit_sanitized_load_immediate(RCX, constant)
+                self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RCX, self.immediate_value_key as i32 as i64, None));
+            }
+            self.emit_ins(X86Instruction::store(size, RCX, RAX, host_access));
+        } else {
+            self.emit_ins(X86Instruction::load(size, RAX, REGISTER_SCRATCH, host_access));
+        }
+        self.emit_ins(X86Instruction::load(OperandSize::S64, RSP, RCX, saved_rcx));
+        self.emit_ins(X86Instruction::load(OperandSize::S64, RSP, RAX, saved_rax));
+        self.emit_ins(X86Instruction::return_near());
+
+        self.resolve_local_jump(no_region);
+        self.emit_ins(X86Instruction::load(OperandSize::S64, RSP, RDX, saved_rdx));
+        for mismatch in mismatches {
+            self.resolve_local_jump(mismatch);
+        }
+        self.emit_ins(X86Instruction::load(OperandSize::S64, RSP, RCX, saved_rcx));
+        self.emit_ins(X86Instruction::load(OperandSize::S64, RSP, RAX, saved_rax));
+    }
+
     /// Helper for load and store instructions
     pub fn emit_address_translation(&mut self, dst: Option<X86Register>, vm_addr: Value, len: u64, value: Option<Value>) {
         debug_assert_ne!(dst.is_some(), value.is_some());
@@ -1604,6 +1733,10 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             self.set_anchor(ANCHOR_TRANSLATE_MEMORY_ADDRESS + target_offset);
             self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x3B, REGISTER_INSTRUCTION_METER, RSP, Some(X86IndirectAccess::OffsetIndexShift(-8, RSP, 0)))); // cmp REGISTER_INSTRUCTION_METER, pc (on rsp);
             self.emit_ins(X86Instruction::conditional_jump_immediate(0x86, self.relative_to_anchor(ANCHOR_THROW_EXCEEDED_MAX_INSTRUCTIONS, 6)));
+            // Matches the mapping type that MemoryMapping::new_uninitialized picks
+            if !self.config.aligned_memory_mapping && self.executable.get_sbpf_version() < SBPFVersion::V4 {
+                self.emit_unaligned_translation(*len as u64, *anchor_base != 0, *anchor_base == 8);
+            }
             // skip over the two slots pushed by the caller, we'll pop them before returning
             self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, RSP, 24, None)); // RSP -= 24
             // call MemoryMapping::(load|store)_first_attempt, which returns whether it succeeded in RAX

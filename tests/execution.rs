@@ -4864,3 +4864,75 @@ fn test_access_violation_handler_consumes_instruction_meter() {
         },
     );
 }
+
+#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+#[test]
+fn test_unaligned_translation_fragmented_regions() {
+    use solana_sbpf::vm::{CallFrame, ExecutionMode};
+    let config = Config {
+        enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V0,
+        ..Config::default()
+    };
+    for (width, len) in [("b", 1), ("h", 2), ("w", 4), ("dw", 8)] {
+        // The last access ends at, across or past the end of the first region.
+        for (offset, store) in [(32 - len, false), (32 - len, true), (31, false), (32, true)] {
+            // Six adjacent regions are more than the JIT caches, so lookups hit, miss and evict.
+            let mut assembly = String::new();
+            for index in [0, 0, 1, 2, 3, 0, 4, 5, 5, 1, 2, 3] {
+                assembly += &format!("ldxb r0, [r1+{}]\n", index * 32);
+            }
+            // The last region is read-only until the access violation handler replaces it.
+            assembly += "stb [r1+160], 7\nldxb r0, [r1+160]\n";
+            assembly += &if store {
+                format!("stx{width} [r1+{offset}], r4\nexit")
+            } else {
+                format!("ldx{width} r0, [r1+{offset}]\nexit")
+            };
+            let executable = assemble::<TestContextObject>(
+                &assembly,
+                Arc::new(BuiltinProgram::new_loader(config.clone())),
+            )
+            .unwrap();
+            executable.verify::<RequisiteVerifier>().unwrap();
+            executable.jit_compile().unwrap();
+            let run = |mut mode| {
+                let mut input: Vec<u8> = (0..192).collect();
+                let mut copy = [0u8; 32];
+                let copy_ptr = &raw mut copy[..];
+                let mut regions: Vec<_> = input
+                    .chunks_mut(32)
+                    .zip((ebpf::MM_INPUT_START..).step_by(32))
+                    .map(|(chunk, vm_addr)| MemoryRegion::new(&raw mut *chunk, vm_addr))
+                    .collect();
+                regions[5].make_immutable();
+                regions[5].access_violation_handler_payload = Some(0);
+                let mut context = TestContextObject::new(100);
+                create_vm!(
+                    vm,
+                    &executable,
+                    &mut context,
+                    stack,
+                    heap,
+                    regions,
+                    Some(Box::new(move |_, region, _, _, _, _| {
+                        if region.access_violation_handler_payload.is_some() {
+                            // SAFETY: `copy` outlives the mapping and has the region's length.
+                            unsafe { region.redirect(copy_ptr) };
+                        }
+                    }))
+                );
+                vm.registers[4] = 0x123456789abcdef0;
+                let mut call_frames = vec![CallFrame::default(); config.max_call_depth];
+                let (count, result) = vm.execute_program(&executable, &mut mode, &mut call_frames);
+                (count, format!("{result:?}"), input, copy)
+            };
+            let expected = run(ExecutionMode::Interpreted);
+            assert_eq!(expected, run(ExecutionMode::Jit), "{assembly}");
+            assert_eq!(
+                expected.1.starts_with("Ok"),
+                offset == 32 - len || offset == 32
+            );
+            assert_eq!(expected.3[0], 7);
+        }
+    }
+}
