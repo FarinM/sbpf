@@ -233,9 +233,11 @@ unsafe impl HostMemoryObject for HostBuffer {
 /// Memory region for bounds checking and address translation
 #[derive(Eq, PartialEq, Clone)]
 pub struct MemoryRegion {
-    host: HostBuffer,
+    pub(crate) host_addr: *mut u8,
+    pub(crate) len: usize,
+    pub(crate) is_writable: bool,
     /// start virtual address
-    vm_addr: u64,
+    pub(crate) vm_addr: u64,
     /// User defined payload for the [AccessViolationHandler]
     pub access_violation_handler_payload: Option<u16>,
 }
@@ -246,7 +248,9 @@ impl MemoryRegion {
     /// This region will be made available in the guest at `vm_addr`.
     fn new_internal(host: HostBuffer, vm_addr: u64) -> Self {
         MemoryRegion {
-            host,
+            host_addr: host.ptr().cast_mut().cast(),
+            len: host.len(),
+            is_writable: host.is_mutable(),
             vm_addr,
             access_violation_handler_payload: None,
         }
@@ -277,7 +281,10 @@ impl MemoryRegion {
     /// must adhere to all the same contracts as the `MemoryRegion`s used for
     /// [`MemoryMapping::replace_region`].
     pub unsafe fn redirect<HO: HostMemoryObject>(&mut self, host: HO) {
-        self.host = host.host();
+        let host = host.host();
+        self.host_addr = host.ptr().cast_mut().cast();
+        self.len = host.len();
+        self.is_writable = host.is_mutable();
     }
 
     /// Ensure that this memory region is immutable.
@@ -307,17 +314,21 @@ impl MemoryRegion {
     ///
     /// This can be used to construct a new memory region.
     pub fn host_buffer(&self) -> HostBuffer {
-        self.host
+        if self.is_writable {
+            HostBuffer::Mutable(ptr::slice_from_raw_parts_mut(self.host_addr, self.len))
+        } else {
+            HostBuffer::Immutable(ptr::slice_from_raw_parts(self.host_addr, self.len))
+        }
     }
 
     /// Length of this memory region in bytes.
     pub fn len(&self) -> usize {
-        self.host.len()
+        self.len
     }
 
     /// Is the length of this memory region 0 bytes?
     pub fn is_empty(&self) -> bool {
-        self.host.is_empty()
+        self.len == 0
     }
 
     /// Convert a virtual machine address into a host slice.
@@ -335,7 +346,9 @@ impl MemoryRegion {
 
         let begin_offset = vm_addr.saturating_sub(self.vm_addr);
         if let Some(end_offset) = begin_offset.checked_add(len) {
-            return self.host.get(begin_offset as usize..end_offset as usize);
+            return self
+                .host_buffer()
+                .get(begin_offset as usize..end_offset as usize);
         }
         None
     }
@@ -344,7 +357,7 @@ impl MemoryRegion {
 impl fmt::Debug for MemoryRegion {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let vm_addr = self.vm_addr_range();
-        let (host_addr, len, writable) = match self.host {
+        let (host_addr, len, writable) = match self.host_buffer() {
             HostBuffer::Immutable(p) => (p.addr() as u64, p.len() as u64, false),
             HostBuffer::Mutable(p) => (p.addr() as u64, p.len() as u64, true),
         };
@@ -1346,19 +1359,28 @@ mod test {
         assert!(m.find_region(ebpf::MM_REGION_SIZE - 1).is_none());
         assert_eq!(
             HostBuffer::Mutable(&raw mut mem1[..]),
-            m.find_region(ebpf::MM_REGION_SIZE).unwrap().1.host,
+            m.find_region(ebpf::MM_REGION_SIZE).unwrap().1.host_buffer(),
         );
         assert_eq!(
             HostBuffer::Mutable(&raw mut mem1[..]),
-            m.find_region(ebpf::MM_REGION_SIZE + 3).unwrap().1.host,
+            m.find_region(ebpf::MM_REGION_SIZE + 3)
+                .unwrap()
+                .1
+                .host_buffer(),
         );
         assert_eq!(
             HostBuffer::Immutable(&raw const mem2[..]),
-            m.find_region(ebpf::MM_REGION_SIZE + 4).unwrap().1.host,
+            m.find_region(ebpf::MM_REGION_SIZE + 4)
+                .unwrap()
+                .1
+                .host_buffer(),
         );
         assert_eq!(
             HostBuffer::Immutable(&raw const mem2[..]),
-            m.find_region(ebpf::MM_REGION_SIZE + 7).unwrap().1.host,
+            m.find_region(ebpf::MM_REGION_SIZE + 7)
+                .unwrap()
+                .1
+                .host_buffer(),
         );
         assert!(m.find_region(ebpf::MM_REGION_SIZE + 8).is_some());
     }
@@ -1386,20 +1408,29 @@ mod test {
         assert_eq!(m.find_region(ebpf::MM_REGION_SIZE - 1).unwrap().1.len(), 0);
         assert_eq!(
             HostBuffer::Mutable(&raw mut mem1[..]),
-            m.find_region(ebpf::MM_REGION_SIZE).unwrap().1.host,
+            m.find_region(ebpf::MM_REGION_SIZE).unwrap().1.host_buffer(),
         );
         assert_eq!(
             HostBuffer::Mutable(&raw mut mem1[..]),
-            m.find_region(ebpf::MM_REGION_SIZE + 3).unwrap().1.host,
+            m.find_region(ebpf::MM_REGION_SIZE + 3)
+                .unwrap()
+                .1
+                .host_buffer(),
         );
         assert!(m.find_region(ebpf::MM_REGION_SIZE + 4).is_some());
         assert_eq!(
             HostBuffer::Immutable(&raw const mem2[..]),
-            m.find_region(ebpf::MM_REGION_SIZE * 2).unwrap().1.host,
+            m.find_region(ebpf::MM_REGION_SIZE * 2)
+                .unwrap()
+                .1
+                .host_buffer(),
         );
         assert_eq!(
             HostBuffer::Immutable(&raw const mem2[..]),
-            m.find_region(ebpf::MM_REGION_SIZE * 2 + 3).unwrap().1.host,
+            m.find_region(ebpf::MM_REGION_SIZE * 2 + 3)
+                .unwrap()
+                .1
+                .host_buffer(),
         );
         assert!(m.find_region(ebpf::MM_REGION_SIZE * 3 + 4).is_none());
     }
@@ -1757,11 +1788,11 @@ mod test {
             assert_eq!(mapping.regions[1].len(), 0);
             assert_eq!(
                 HostBuffer::Mutable(&raw mut mem1[..]),
-                mapping.regions[0].host,
+                mapping.regions[0].host_buffer(),
             );
             assert_eq!(
                 HostBuffer::Immutable(&raw const mem2[..]),
-                mapping.regions[2].host,
+                mapping.regions[2].host_buffer(),
             );
 
             // two regions in the same slot are rejected
@@ -1797,11 +1828,15 @@ mod test {
             // slot 0
             assert_eq!(
                 HostBuffer::Immutable(&raw const mem1[..]),
-                mapping.find_region(0).unwrap().1.host,
+                mapping.find_region(0).unwrap().1.host_buffer(),
             );
             assert_eq!(
                 HostBuffer::Immutable(&raw const mem1[..]),
-                mapping.find_region(region_size - 1).unwrap().1.host,
+                mapping
+                    .find_region(region_size - 1)
+                    .unwrap()
+                    .1
+                    .host_buffer(),
             );
             // slot 1 is the empty region inserted by initialize()
             assert_eq!(mapping.find_region(region_size).unwrap().0, 1);
@@ -1809,11 +1844,19 @@ mod test {
             // slot 2
             assert_eq!(
                 HostBuffer::Immutable(&raw const mem2[..]),
-                mapping.find_region(region_size * 2).unwrap().1.host,
+                mapping
+                    .find_region(region_size * 2)
+                    .unwrap()
+                    .1
+                    .host_buffer(),
             );
             assert_eq!(
                 HostBuffer::Immutable(&raw const mem2[..]),
-                mapping.find_region(region_size * 3 - 1).unwrap().1.host,
+                mapping
+                    .find_region(region_size * 3 - 1)
+                    .unwrap()
+                    .1
+                    .host_buffer(),
             );
             // beyond the last region
             assert!(mapping.find_region(region_size * 3).is_none());
@@ -1863,7 +1906,11 @@ mod test {
             };
             assert_eq!(
                 HostBuffer::Immutable(&raw const mem3[..]),
-                mapping.find_region(region_size * 2).unwrap().1.host,
+                mapping
+                    .find_region(region_size * 2)
+                    .unwrap()
+                    .1
+                    .host_buffer(),
             );
         }
     }
